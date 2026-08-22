@@ -72,12 +72,6 @@ UPDATE_JSON_URL = "https://raw.githubusercontent.com/r1rk/kemoffu_downloader/ref
 # PyInstaller等でexe化されている場合はexeの場所、そうでなければこのスクリプトの場所を基準にする。
 IS_FROZEN = bool(getattr(sys, 'frozen', False))
 
-# --noconsole(windowed)でexe化すると、Windows環境ではsys.stdout/sys.stderrが
-# None になることがある(PyInstallerのバージョンや環境依存)。
-# この状態で万一 print() 等が呼ばれると "'NoneType' object has no attribute 'write'"
-# で例外になり、意図しない場所でクラッシュ/エラーダイアログの原因になる。
-# コード側で print() を極力使わない方針だが、保険として起動時にダミーの
-# 書き込み先へ差し替えておく。
 if IS_FROZEN:
     class _NullWriter:
         def write(self, *a, **k): pass
@@ -95,19 +89,6 @@ else:
 def app_path(*parts):
     return os.path.join(APP_DIR, *parts)
 
-# --- kemono-dl.py 起動コマンドの組み立て ------------------------------------
-# 重要: exe化(PyInstaller等)すると sys.executable は「Pythonインタプリタ」ではなく
-# 「自分自身(このGUIのexe)」を指すようになる。そのため素朴に
-#     QProcess.start(sys.executable, [kemono_dl_path] + args)
-# としてしまうと、exe化後は kemono-dl.py が実行されず、
-# 自分自身(GUI)がもう1つ余計な引数付きで多重起動されてしまう(実際に報告のあった不具合)。
-#
-# 対策として、
-#   1) kemono_dl_path が .py の場合は「別途用意したPythonインタプリタ」で実行する
-#      (スクリプト実行中は sys.executable がそのままPythonなのでそれを使う。
-#       exe化後は resolve_python_executable() で明示的に見つけたPythonを使う)
-#   2) kemono_dl_path が .exe/.bat/.cmd 等、それ自体が実行可能な場合は
-#      Pythonを介さず直接実行する(kemono-dl側もexe化して配布するケースに対応)
 def build_launch_command(kemono_dl_path, python_executable=None):
     """QProcess.start()に渡す (program, prefix_args) を返す。
     戻り値の prefix_args は、呼び出し側で追加の引数リストの先頭に連結する。
@@ -116,13 +97,6 @@ def build_launch_command(kemono_dl_path, python_executable=None):
         return kemono_dl_path, []
     prog = python_executable or sys.executable
     return prog, [kemono_dl_path]
-
-# app_path(APP_DIR)は「exeやスクリプト本体が置かれている場所」なので、
-# kemono-dl.py本体の探索など読み取り専用の用途には引き続き使う。
-# 一方、config.json等の書き込みが発生するファイルをここに置くと、
-# Program Files配下等の管理者権限が必要な場所にインストールされた場合、
-# UACに拒否されて保存できない(または仮想化されて分かりにくい場所に飛ぶ)。
-# そのため、書き込みを伴うファイルはOS標準のユーザーデータ領域へ分離する。
 
 def get_user_data_dir():
     if sys.platform == "win32":
