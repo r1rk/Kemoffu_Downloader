@@ -38,13 +38,7 @@ try:
 except ImportError:
     HAS_WEBENGINE = False
 
-# 注意(exe化時): importに成功して HAS_WEBENGINE=True になっていても、
-# PyInstaller等でexe化する際にQtWebEngineが必要とするリソース
-# (locales, icudtl.dat, QtWebEngineProcess本体など)が正しく同梱されていないと、
-# 実際に QWebEngineView() を生成した瞬間に例外や別プロセスのクラッシュが起きることがある。
-# ビルド時は `--collect-all PyQt6` 等でWebEngine関連のデータファイルを
-# 明示的に同梱すること。ここでは万一それでも失敗した場合に備え、
-# アプリ全体を巻き込んで落ちないよう例外を捕まえるヘルパーを用意する。
+# 例外を捕まえるヘルパーを用意する
 def try_create_webview():
     if not HAS_WEBENGINE:
         return None
