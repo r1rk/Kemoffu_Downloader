@@ -38,7 +38,6 @@ try:
 except ImportError:
     HAS_WEBENGINE = False
 
-# 例外を捕まえるヘルパーを用意する
 def try_create_webview():
     if not HAS_WEBENGINE:
         return None
@@ -960,9 +959,6 @@ class CreatorCard(QFrame):
         drag.exec(Qt.DropAction.CopyAction)
 
 class CustomCardFrame(QFrame):
-    # do_visual_search用のカード。以前は QFrame インスタンスに対して
-    # paintEvent を動的に上書き(モンキーパッチ)していたが、可読性・保守性、
-    # および参照関係が崩れた際の予期せぬ挙動を避けるため専用クラス化した。
     def __init__(self, parent=None):
         super().__init__(parent)
         self._background_pixmap = None
