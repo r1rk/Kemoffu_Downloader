@@ -1,6 +1,6 @@
 {
-  "version": "1.0.3",
-  "download_url": "https://github.com/r1rk/kemoffu_downloader/archive/refs/heads/main.zip",
-  "changelog": "・新機能の追加\n・軽微なバグの修正",
+  "version": "1.1.0",
+  "url": "https://github.com/r1rk/kemoffu_downloader/archive/refs/heads/main.zip",
+  "changelog": "・WAF/Cookie処理改善・Pawchiveお気に入り投稿対応・お気に入り検索追加・各種不具合修正",
   "mandatory": false
 }
