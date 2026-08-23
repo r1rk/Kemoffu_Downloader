@@ -64,7 +64,7 @@ def is_newer_version(latest, current):
     except Exception:
         return False
 
-CURRENT_VERSION = "1.0.3"
+CURRENT_VERSION = "1.1.0"
 UPDATE_JSON_URL = "https://raw.githubusercontent.com/r1rk/kemoffu_downloader/refs/heads/main/update.json"
 
 # 実行時のカレントディレクトリ(CWD)に依存させないためのアプリ基準ディレクトリ。
@@ -515,6 +515,93 @@ class CacheUpdateWorker(QThread):
 
         self.finished_signal.emit(combined_cache, error_messages, site_counts, waf_suspected_domains)
 
+class FavoritesFetchWorker(QThread):
+    finished_signal = pyqtSignal(list, list)  # (favorites_list, error_messages)
+
+    def __init__(self, cookie_file, waf_cookies=None):
+        super().__init__()
+        self.cookie_file = cookie_file
+        self.waf_cookies = waf_cookies or {}
+
+    def _parse_cookie_file(self):
+        cookies_by_domain = {}
+        try:
+            with open(self.cookie_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("#") or not line.strip():
+                        continue
+                    parts = line.strip().split("\t")
+                    if len(parts) >= 7:
+                        raw_domain = parts[0].lower().lstrip(".")
+                        name = parts[5]
+                        value = parts[6]
+                        
+                        # kemono, coomer, pawchive のドメインを分類
+                        target_domain = None
+                        if "pawchive.pw" in raw_domain:
+                            target_domain = "pawchive.pw"
+                        elif "kemono.cr" in raw_domain or "kemono.su" in raw_domain:
+                            target_domain = "kemono.cr"
+                        elif "coomer.st" in raw_domain or "coomer.su" in raw_domain:
+                            target_domain = "coomer.st"
+                            
+                        if target_domain:
+                            if target_domain not in cookies_by_domain:
+                                cookies_by_domain[target_domain] = {}
+                            cookies_by_domain[target_domain][name] = value
+        except Exception:
+            pass
+
+        return {d: "; ".join([f"{k}={v}" for k, v in c.items()]) for d, c in cookies_by_domain.items()}
+
+    def run(self):
+        cookie_map = self._parse_cookie_file()
+        targets = [
+            ("Kemono", "kemono.cr", "https://kemono.cr/api/v1/account/favorites?type=artist"),
+            ("Coomer", "coomer.st", "https://coomer.st/api/v1/account/favorites?type=artist"),
+            ("Pawchive", "pawchive.pw", "https://pawchive.pw/api/v1/account/favorites?type=artist"),
+        ]
+        
+        all_favorites = []
+        errors = []
+
+        for site_name, domain, api_url in targets:
+            try:
+                cookie_header = self.waf_cookies.get(domain) or cookie_map.get(domain)
+                if not cookie_header:
+                    continue
+                
+                headers = {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'Accept': 'application/json',
+                    'Referer': f'https://{domain}/',
+                    'Cookie': cookie_header
+                }
+
+                req = urllib.request.Request(api_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as res:
+                    raw = res.read().decode('utf-8')
+                
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict):
+                            item["_site"] = site_name
+                            item["_domain"] = domain
+                    all_favorites.extend(data)
+            except urllib.error.HTTPError as e:
+                errors.append(f"{site_name}(HTTP {e.code})")
+            except Exception as e:
+                errors.append(f"{site_name}({e})")
+
+        # 本家仕様に準拠: 更新日時(updated / indexed)の新しい順(降順)にソート
+        all_favorites.sort(
+            key=lambda x: str(x.get("updated") or x.get("indexed") or ""),
+            reverse=True
+        )
+
+        self.finished_signal.emit(all_favorites, errors)
+
 class PreviewTaskSignals(QObject):
     log = pyqtSignal(str, str)
     finished = pyqtSignal(str)
@@ -629,18 +716,22 @@ class CreatorFetchSignals(QObject):
     waf_warning = pyqtSignal(str, str, str, str, str, str)  # domain, error_text, target_url, service, user_id, extracted_name
 
 class CreatorFetchWorker(QRunnable):
-    def __init__(self, target_url, domain, service, user_id, extracted_name, max_retry=3, waf_cookies=None):
+    def __init__(self, target_url, domain, service, user_id, extracted_name, max_retry=3, waf_cookies=None, stop_event=None):
         super().__init__()
         self.target_url = target_url
         self.domain = domain
         self.service = service
         self.user_id = user_id
         self.extracted_name = extracted_name
-        self.max_retry = max_retry  # 「高度な設定」タブの再試行回数(--retry)に追従(呼び出し元でメインスレッドから読んで渡す) 理由はこれを個別設定に分けるスペースがなかったので
-        self.waf_cookies = waf_cookies or {}  # {domain: "cookie_header"} Turnstile等を人間が突破済みのセッション
+        self.max_retry = max_retry
+        self.waf_cookies = waf_cookies or {}
+        self.stop_event = stop_event
         self.signals = CreatorFetchSignals()
 
     def run(self):
+        if self.stop_event and self.stop_event.is_set():
+            return
+
         msg = L("msg_api_fetching").replace("{user_id}", self.user_id)
         self.signals.log.emit("SYS", msg)
         offset = 0
@@ -651,22 +742,30 @@ class CreatorFetchWorker(QRunnable):
         creator_label = group_title
         
         while True:
+            # 停止ボタンが押されていたら即座に処理を中断
+            if self.stop_event and self.stop_event.is_set():
+                self.signals.log.emit("SYS", f"[{self.user_id}] 停止要求により取得を中断しました。")
+                return
+
             api_url = f"https://{self.domain}/api/v1/{self.service}/user/{self.user_id}?o={offset}"
             retry = 0
             page_data = None
             last_error = None
-
-            # このページ(offset)単位で、個別インターバルを挟みながら再試行する。
-            # 検索モードの画像取得と同じ方針: 429は0.5〜1秒、それ以外は0.1〜0.3秒。
-            # QRunnable(バックグラウンドスレッド)内なのでtime.sleepで待ってもGUIはブロックしない。
             is_waf_suspected = False
+
             while retry <= self.max_retry:
+                if self.stop_event and self.stop_event.is_set():
+                    return
+
                 try:
-                    headers = {'User-Agent': 'Mozilla/5.0'}
+                    headers = {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                        'Accept': 'application/json',
+                        'Referer': f'https://{self.domain}/'
+                    }
                     if self.domain in self.waf_cookies:
-                        # 人間がTurnstile等を実際に突破して得たセッションを使うことで、
-                        # 「正当な操作である」ことをそのCookie自体が証明する形でリクエストする
                         headers['Cookie'] = self.waf_cookies[self.domain]
+
                     req = urllib.request.Request(api_url, headers=headers)
                     with urllib.request.urlopen(req, timeout=10) as res:
                         raw = res.read().decode('utf-8')
@@ -674,48 +773,51 @@ class CreatorFetchWorker(QRunnable):
                     try:
                         parsed = json.loads(raw)
                     except json.JSONDecodeError as e:
-                        # JSONとして読めない = HTMLのチャレンジページ等が返ってきている可能性が高い
                         last_error = e
                         is_waf_suspected = True
-                        if retry >= self.max_retry:
-                            break
-                        time.sleep(random.uniform(0.1, 0.3))
+                        if retry >= self.max_retry: break
+                        time.sleep(1.0)
                         retry += 1
                         continue
 
                     if not isinstance(parsed, list):
-                        # JSONとしては読めたがリスト形式ではない = こちらもチャレンジ応答等の
-                        # 想定外のレスポンスの可能性が高い(そのままforで回すと落ちるため事前に弾く)
                         last_error = ValueError("想定外の応答形式" if CURRENT_LANG == "ja" else "unexpected response format")
                         is_waf_suspected = True
-                        if retry >= self.max_retry:
-                            break
-                        time.sleep(random.uniform(0.1, 0.3))
+                        if retry >= self.max_retry: break
+                        time.sleep(1.0)
                         retry += 1
                         continue
 
                     page_data = parsed
+                    # 正常取得時もサーバー負荷軽減のため 0.5秒 のインターバルを設ける
+                    time.sleep(0.5)
                     break
+
                 except urllib.error.HTTPError as e:
                     last_error = e
                     if e.code == 403:
                         is_waf_suspected = True
                     if retry >= self.max_retry:
                         break
-                    delay = random.uniform(0.5, 1.0) if e.code == 429 else random.uniform(0.1, 0.3)
+                    
+                    # 429(Too Many Requests)を検知した場合、待機時間を大幅に拡大 (3秒, 6秒, 12秒...)
+                    if e.code == 429:
+                        delay = max(3.0, (2 ** retry) * 3.0 + random.uniform(0.5, 1.5))
+                        self.signals.log.emit("SYS", f"[{self.user_id}] 429レートリミット検知: {delay:.1f}秒 待機して再試行します...")
+                    else:
+                        delay = 1.0 + random.uniform(0.2, 0.5)
+                    
                     time.sleep(delay)
                     retry += 1
+
                 except Exception as e:
                     last_error = e
                     if retry >= self.max_retry:
                         break
-                    is_429 = "429" in str(e)
-                    delay = random.uniform(0.5, 1.0) if is_429 else random.uniform(0.1, 0.3)
-                    time.sleep(delay)
+                    time.sleep(1.0)
                     retry += 1
 
             if page_data is None:
-                # 再試行上限に達しても取得できなかった場合、明示的にログへ残す
                 err_msg = L("msg_api_err").replace("{user_id}", self.user_id).replace("{e}", str(last_error))
                 self.signals.log.emit("SYS", err_msg)
                 self.signals.log.emit("SYS",
@@ -749,7 +851,9 @@ class CreatorFetchWorker(QRunnable):
                 
         end_msg = L("msg_api_fetched").replace("{user_id}", self.user_id).replace("{tasks}", str(len(all_tasks)))
         self.signals.log.emit("SYS", end_msg)
-        self.signals.finished.emit(all_tasks)
+        
+        if not (self.stop_event and self.stop_event.is_set()):
+            self.signals.finished.emit(all_tasks)
 
 class TaskWidget(QWidget):
     preview_requested = pyqtSignal(str)
@@ -1084,11 +1188,15 @@ class ImageSearchDialog(QDialog):
     DEFAULT_COLS = 3
     DEFAULT_ROWS = 4
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, data_source=None, is_favorites_mode=False):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)  # 閉じた際にC++/Pythonのメモリを確実に解放(🛠️3-②)
         self.parent = parent
-        self.setWindowTitle("画像検索モード ※ドラッグ&ドロップ対応" if CURRENT_LANG == "ja" else "Visual Search Mode (Drag & Drop supported)")
+        self.data_source = data_source
+        self.is_favorites_mode = is_favorites_mode
+
+        title_suffix = " (⭐ お気に入りモード)" if is_favorites_mode else " ※ドラッグ&ドロップ対応"
+        self.setWindowTitle("画像検索モード" + title_suffix if CURRENT_LANG == "ja" else "Visual Search Mode" + title_suffix)
 
         # 解決：非モーダル起動時、親ウィンドウの前面に常に固定させるフラグを設定
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
@@ -1110,8 +1218,9 @@ class ImageSearchDialog(QDialog):
 
         top_layout = QHBoxLayout()
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("クリエイター名やIDを入力...")
-        self.search_input.setText(self.parent.search_input.text())
+        self.search_input.setPlaceholderText("クリエイター名やIDを入力..." if not is_favorites_mode else "お気に入り内を絞り込み検索 (空欄で全件表示)...")
+        if not is_favorites_mode:
+            self.search_input.setText(self.parent.search_input.text())
         self.search_input.setAcceptDrops(False)  # 自身の検索バーへの誤ドロップを防止
         top_layout.addWidget(self.search_input)
 
@@ -1130,7 +1239,7 @@ class ImageSearchDialog(QDialog):
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff) # けっこういい細かい修正
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_content = QWidget()
         self.grid = QGridLayout(self.scroll_content)
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
@@ -1179,7 +1288,8 @@ class ImageSearchDialog(QDialog):
         outer_margin = 24
         self.resize(scroll_w + scrollbar_w + outer_margin, scroll_h + chrome_h)
 
-        if self.search_input.text().strip():
+        # お気に入りモード時は初期状態で全件表示、通常モード時は検索ワードがあれば検索実行
+        if self.is_favorites_mode or self.search_input.text().strip():
             QTimer.singleShot(100, lambda: self.do_visual_search(page=1))
 
     def _on_search_text_live_changed(self):
@@ -1213,7 +1323,10 @@ class ImageSearchDialog(QDialog):
         query = self.search_input.text().strip().lower()
         self.image_retry_limit = self.parent.spin_image_retry.value() if hasattr(self.parent, "spin_image_retry") else 3
 
-        if not query or not hasattr(self.parent, "search_cache") or not self.parent.search_cache:
+        # データソースの決定（お気に入りモード時は渡されたリスト、通常時はキャッシュ）
+        source_data = self.data_source if self.is_favorites_mode else getattr(self.parent, "search_cache", None)
+
+        if not source_data or (not self.is_favorites_mode and not query):
             self.all_matches = []
             self._update_pagination_ui()
             return
@@ -1223,15 +1336,17 @@ class ImageSearchDialog(QDialog):
         if self.parent.cb_search_c.isChecked(): allowed_sites.add("Coomer")
         if self.parent.cb_search_p.isChecked(): allowed_sites.add("Pawchive")
 
-        # 2. まず全件スキャンして合致件数を確定する(ページネーションの総数表示に必要)
+        # 2. 全件スキャンして合致件数を確定する(ページネーションの総数表示に必要)
         self.all_matches = []
-        for item in self.parent.search_cache:
+        for item in source_data:
             site = item.get("_site", "Pawchive")
-            if site not in allowed_sites:
+            if not self.is_favorites_mode and site not in allowed_sites:
                 continue
             name = item.get("name", "")
             user_id = item.get("id", "")
-            if query in name.lower() or query in str(user_id):
+            
+            # お気に入りモード時はクエリ空欄なら全件追加、クエリがあれば絞り込み
+            if not query or (query in name.lower() or query in str(user_id)):
                 self.all_matches.append(item)
 
         total_pages = self._total_pages()
@@ -1254,8 +1369,9 @@ class ImageSearchDialog(QDialog):
             name = item.get("name", "")
             user_id = item.get("id", "")
             service = item.get("service", "")
+            updated = item.get("updated") or item.get("indexed") or ""
 
-            card, lbl_icon = self._build_card(site, name, user_id, service)
+            card, lbl_icon = self._build_card(site, name, user_id, service, updated=updated)
             self._current_cards.append(card)
 
             creator_key = f"{site}:{service}:{user_id}:{idx}"
@@ -1351,7 +1467,7 @@ class ImageSearchDialog(QDialog):
             btn.clicked.connect(lambda checked, pp=p: self.do_visual_search(page=pp))
             self.page_number_buttons_layout.addWidget(btn)
 
-    def _build_card(self, site, name, user_id, service):
+    def _build_card(self, site, name, user_id, service, updated=""):
         card = CustomCardFrame()
         card.setFixedSize(280, 105)
 
@@ -1369,13 +1485,27 @@ class ImageSearchDialog(QDialog):
         card_layout.addWidget(lbl_icon)
 
         info_layout = QVBoxLayout()
+        info_layout.setSpacing(2)
+        
         lbl_name = QLabel(name)
         lbl_name.setStyleSheet("color: #fff; font-weight: bold; font-size: 13px; background: transparent; border: none; padding: 0px;")
+        
         lbl_sub = f"{service} / ID: {user_id}"
         lbl_info = QLabel(lbl_sub)
         lbl_info.setStyleSheet("color: #bbb; font-size: 10px; background: transparent; border: none; padding: 0px;")
+        
         info_layout.addWidget(lbl_name)
         info_layout.addWidget(lbl_info)
+
+        # 更新日時が存在する場合は整形して追加表示 (YYYY-MM-DD HH:MM)
+        if updated:
+            clean_date = str(updated).replace("T", " ")
+            if len(clean_date) >= 16:
+                clean_date = clean_date[:16]
+            lbl_date = QLabel(f"🕒 {clean_date}")
+            lbl_date.setStyleSheet("color: #88c0d0; font-size: 10px; background: transparent; border: none; padding: 0px;")
+            info_layout.addWidget(lbl_date)
+
         card_layout.addLayout(info_layout)
 
         btn_add = QPushButton("＋")
@@ -1385,15 +1515,16 @@ class ImageSearchDialog(QDialog):
         def make_add(url=creator_url):
             cur = self.parent.text_urls.toPlainText().strip()
             self.parent.text_urls.setPlainText((cur + "\n" + url) if cur else url)
+            mode_str = "お気に入り一覧" if self.is_favorites_mode else "画像検索"
             if hasattr(self.parent, "log"):
-                self.parent.log("SYS", f"画像検索からURLを追加しました: {url}")
+                self.parent.log("SYS", f"{mode_str}からURLを追加しました: {url}")
             elif hasattr(self.parent, "parent") and hasattr(self.parent.parent, "log"):
                 try:
-                    self.parent.parent.log("SYS", f"画像検索からURLを追加しました: {url}")
+                    self.parent.parent.log("SYS", f"{mode_str}からURLを追加しました: {url}")
                 except Exception:
-                    print(f"[SYS] 画像検索からURLを追加しました: {url}")
+                    print(f"[SYS] {mode_str}からURLを追加しました: {url}")
             else:
-                print(f"[SYS] 画像検索からURLを追加しました: {url}")
+                print(f"[SYS] {mode_str}からURLを追加しました: {url}")
 
         btn_add.clicked.connect(lambda _, u=creator_url: make_add(u))
         card_layout.addWidget(btn_add)
@@ -1801,10 +1932,6 @@ class WorkerProcess(QObject):
                 except: self.process.terminate()
 
 class WafCheckDialog(QDialog):
-    # 403が閾値を超えた際に、プロキシではなくサイト側のWAF/Turnstile等のアクセス制限を
-    # 疑うケース向けのダイアログ。単に手動でブラウザを開かせるだけでなく、
-    # ユーザーが実際にTurnstile等を突破して得たセッションのCookieを取得し、
-    # それを以後の情報取得APIリクエストに使うことで「正当な操作であること」を証明する。
     def __init__(self, domain, retry_callback=None, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -1813,6 +1940,11 @@ class WafCheckDialog(QDialog):
         self.retry_callback = retry_callback
         self.setWindowTitle(f"アクセス制限の確認 (WAF/Turnstile Check) - {domain}")
         self.resize(1000, 760)
+
+        # Cookieの一意管理用マップ: {(domain, path, name): QNetworkCookie}
+        self._captured_cookies_map = {}
+        self._cookies_done = False
+
         layout = QVBoxLayout(self)
 
         info = QLabel(
@@ -1839,6 +1971,10 @@ class WafCheckDialog(QDialog):
         self.browser.setUrl(QUrl(f"https://{domain}/"))
         layout.addWidget(self.browser, 1)
 
+        # 多重connect防止：初期化時に1度だけシグナルを接続
+        self.cookie_store = self.browser.page().profile().cookieStore()
+        self.cookie_store.cookieAdded.connect(self._on_cookie_added_for_session)
+
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
         layout.addWidget(self.lbl_status)
@@ -1856,11 +1992,9 @@ class WafCheckDialog(QDialog):
     def extract_session_and_retry(self):
         self.btn_retry.setEnabled(False)
         self.btn_retry.setText("確認中..." if CURRENT_LANG == "ja" else "Checking...")
-        self._captured_cookies = []
+        self._captured_cookies_map.clear()
         self._cookies_done = False
 
-        # QWebEngineCookieStoreには「全件ロード完了」を通知するシグナルが存在しないため、
-        # CookieLoginDialogと同じデバウンス方式(cookieAddedが一定時間途絶えたら完了とみなす)にする。
         self._cookie_quiet_timer = QTimer(self)
         self._cookie_quiet_timer.setSingleShot(True)
         self._cookie_quiet_timer.timeout.connect(self._finish_session_capture)
@@ -1870,28 +2004,31 @@ class WafCheckDialog(QDialog):
         self._cookie_hard_limit_timer.timeout.connect(self._finish_session_capture)
         self._cookie_hard_limit_timer.start(5000)
 
-        self.cookie_store = self.browser.page().profile().cookieStore()
-        self.cookie_store.cookieAdded.connect(self._on_cookie_added_for_session)
         self.cookie_store.loadAllCookies()
         self._cookie_quiet_timer.start(400)
 
     def _on_cookie_added_for_session(self, cookie: QNetworkCookie):
-        # このダイアログで開いているドメインに関係するCookieだけを対象にする
-        # (cf_clearance等、Turnstile通過の証明になるCookieは基本的にそのドメイン自身に紐づく)
         cookie_domain = cookie.domain().lstrip(".")
         if cookie_domain == self.domain or self.domain.endswith("." + cookie_domain) or cookie_domain.endswith("." + self.domain):
-            self._captured_cookies.append(cookie)
-        if hasattr(self, "_cookie_quiet_timer"):
-            self._cookie_quiet_timer.start(400)  # 新着があるたびに静寂タイマーを延長
+            # (domain, path, name) をキーとして最新値で上書き（重複排除）
+            name_str = bytearray(cookie.name()).decode('utf-8', errors='ignore')
+            path_str = cookie.path() or "/"
+            key = (cookie_domain, path_str, name_str)
+            self._captured_cookies_map[key] = cookie
+
+        if hasattr(self, "_cookie_quiet_timer") and self._cookie_quiet_timer.isActive():
+            self._cookie_quiet_timer.start(400)
 
     def _finish_session_capture(self):
         if getattr(self, "_cookies_done", False):
             return
         self._cookies_done = True
-        self._cookie_quiet_timer.stop()
-        self._cookie_hard_limit_timer.stop()
+        if hasattr(self, "_cookie_quiet_timer"):
+            self._cookie_quiet_timer.stop()
+        if hasattr(self, "_cookie_hard_limit_timer"):
+            self._cookie_hard_limit_timer.stop()
 
-        if not self._captured_cookies:
+        if not self._captured_cookies_map:
             self.lbl_status.setText(
                 "このドメインのCookieを取得できませんでした。チェックを通過してから、もう一度お試しください。"
                 if CURRENT_LANG == "ja" else
@@ -1900,9 +2037,10 @@ class WafCheckDialog(QDialog):
             self.btn_retry.setText(self._retry_btn_default_text)
             return
 
+        # 重複排除済みのCookieマップからヘッダー文字列を組み立て
         cookie_header = "; ".join(
             f"{bytearray(c.name()).decode('utf-8', errors='ignore')}={bytearray(c.value()).decode('utf-8', errors='ignore')}"
-            for c in self._captured_cookies
+            for c in self._captured_cookies_map.values()
         )
 
         if self.parent_gui is not None:
@@ -1911,9 +2049,9 @@ class WafCheckDialog(QDialog):
             self.parent_gui.waf_cookies[self.domain] = cookie_header
             if hasattr(self.parent_gui, "log"):
                 self.parent_gui.log("SYS",
-                    f"{self.domain} の認証セッションを取得しました({len(self._captured_cookies)}個のCookie)。再試行します。"
+                    f"{self.domain} の認証セッションを取得しました({len(self._captured_cookies_map)}個のCookie)。再試行します。"
                     if CURRENT_LANG == "ja" else
-                    f"Captured an authenticated session for {self.domain} ({len(self._captured_cookies)} cookies). Retrying.")
+                    f"Captured an authenticated session for {self.domain} ({len(self._captured_cookies_map)} cookies). Retrying.")
 
         if self.retry_callback:
             try:
@@ -1930,6 +2068,8 @@ class CookieLoginDialog(QDialog):
         self.setWindowTitle(L("dlg_cookie"))
         self.resize(1000, 700)
         self.parent_gui = parent
+        self._is_closing = False
+        self.extracted_cookies_map = {}
 
         layout = QVBoxLayout(self)
 
@@ -1937,19 +2077,19 @@ class CookieLoginDialog(QDialog):
         nav_layout.setSpacing(5)
         
         btn_k_login = QPushButton("Kemono ログイン" if CURRENT_LANG == "ja" else "Kemono Login")
-        btn_k_login.clicked.connect(lambda: self.webview.setUrl(QUrl("https://kemono.cr/authentication/login")))
+        btn_k_login.clicked.connect(lambda: self._safe_navigate("https://kemono.cr/authentication/login"))
         btn_k_reg = QPushButton("Kemono 登録" if CURRENT_LANG == "ja" else "Kemono Register")
-        btn_k_reg.clicked.connect(lambda: self.webview.setUrl(QUrl("https://kemono.cr/authentication/register")))
+        btn_k_reg.clicked.connect(lambda: self._safe_navigate("https://kemono.cr/authentication/register"))
         
         btn_c_login = QPushButton("Coomer ログイン" if CURRENT_LANG == "ja" else "Coomer Login")
-        btn_c_login.clicked.connect(lambda: self.webview.setUrl(QUrl("https://coomer.st/authentication/login")))
+        btn_c_login.clicked.connect(lambda: self._safe_navigate("https://coomer.st/authentication/login"))
         btn_c_reg = QPushButton("Coomer 登録" if CURRENT_LANG == "ja" else "Coomer Register")
-        btn_c_reg.clicked.connect(lambda: self.webview.setUrl(QUrl("https://coomer.st/authentication/register")))
+        btn_c_reg.clicked.connect(lambda: self._safe_navigate("https://coomer.st/authentication/register"))
         
         btn_p_login = QPushButton("Pawchive ログイン" if CURRENT_LANG == "ja" else "Pawchive Login")
-        btn_p_login.clicked.connect(lambda: self.webview.setUrl(QUrl("https://pawchive.pw/account/login")))
+        btn_p_login.clicked.connect(lambda: self._safe_navigate("https://pawchive.pw/account/login"))
         btn_p_reg = QPushButton("Pawchive 登録" if CURRENT_LANG == "ja" else "Pawchive Register")
-        btn_p_reg.clicked.connect(lambda: self.webview.setUrl(QUrl("https://pawchive.pw/account/register")))
+        btn_p_reg.clicked.connect(lambda: self._safe_navigate("https://pawchive.pw/account/register"))
 
         nav_layout.addWidget(btn_k_login, 0, 0)
         nav_layout.addWidget(btn_k_reg, 0, 1)
@@ -1964,8 +2104,8 @@ class CookieLoginDialog(QDialog):
             QMessageBox.warning(self, L("dlg_warn"), L("msg_webengine_unavailable"))
             QTimer.singleShot(0, self.reject)
             return
-        self.profile = QWebEngineProfile.defaultProfile()
-        self.webview.setUrl(QUrl("https://kemono.cr/authentication/login"))
+        
+        self.webview.setUrl(QUrl("https://pawchive.pw/account/login"))
         layout.addWidget(self.webview, 1)
 
         bottom_layout = QHBoxLayout()
@@ -1981,51 +2121,84 @@ class CookieLoginDialog(QDialog):
         bottom_layout.addWidget(self.btn_save_cookie)
         layout.addLayout(bottom_layout)
 
-    def extract_cookies_and_close(self):
-        self.btn_save_cookie.setEnabled(False)
-        self.btn_save_cookie.setText("保存中..." if CURRENT_LANG=="ja" else "Saving...")
-        self.extracted_cookies = []
-        self._cookies_written = False
-
-        # QWebEngineCookieStoreには「全件ロード完了」を通知するシグナルが存在しないため、
-        # 固定時間待ちではなく「cookieAddedが一定時間発火しなくなったら完了とみなす」
-        # デバウンス方式にする。cookieが届くたびにタイマーを延長し、届かなくなって
-        # から400ms経ったら書き込む。万一延々と届き続けるケースに備え、絶対上限も設ける。
-        self._cookie_quiet_timer = QTimer(self)
-        self._cookie_quiet_timer.setSingleShot(True)
-        self._cookie_quiet_timer.timeout.connect(self.write_cookies)
-
-        self._cookie_hard_limit_timer = QTimer(self)
-        self._cookie_hard_limit_timer.setSingleShot(True)
-        self._cookie_hard_limit_timer.timeout.connect(self.write_cookies)
-        self._cookie_hard_limit_timer.start(5000)
-
-        self.cookie_store = self.profile.cookieStore()
+        # CookieStore からのシグナル受信接続
+        self.cookie_store = self.webview.page().profile().cookieStore()
         self.cookie_store.cookieAdded.connect(self.on_cookie_added)
-        self.cookie_store.loadAllCookies()
 
-        self._cookie_quiet_timer.start(400)
+    def _safe_navigate(self, url_str):
+        if not self._is_closing and self.webview:
+            self.webview.setUrl(QUrl(url_str))
 
     def on_cookie_added(self, cookie: QNetworkCookie):
-        self.extracted_cookies.append(cookie)
-        if hasattr(self, "_cookie_quiet_timer"):
-            self._cookie_quiet_timer.start(400)  # 新着があるたびに静寂タイマーを延長
+        if self._is_closing:
+            return
+        domain = cookie.domain().lstrip(".")
+        name = bytearray(cookie.name()).decode('utf-8', errors='ignore')
+        path = cookie.path()
+        key = f"{domain}:{name}:{path}"
+        self.extracted_cookies_map[key] = QNetworkCookie(cookie)
+
+    def extract_cookies_and_close(self):
+        if self._is_closing:
+            return
+        self.btn_save_cookie.setEnabled(False)
+        self.btn_save_cookie.setText("Cookie取得中..." if CURRENT_LANG == "ja" else "Extracting...")
+
+        # 1. 現在のページの JavaScript から document.cookie を同期的に吸い出す
+        try:
+            self.webview.page().runJavaScript("document.cookie", self.on_js_cookies_extracted)
+        except Exception:
+            self.on_js_cookies_extracted("")
+
+    def on_js_cookies_extracted(self, js_cookie_str):
+        if self._is_closing:
+            return
+
+        try:
+            current_url = self.webview.url().toString()
+            current_domain = "pawchive.pw"
+            if "kemono" in current_url: current_domain = "kemono.cr"
+            elif "coomer" in current_url: current_domain = "coomer.st"
+
+            if js_cookie_str and isinstance(js_cookie_str, str):
+                for item in js_cookie_str.split(";"):
+                    if "=" in item:
+                        k, v = item.strip().split("=", 1)
+                        q_cookie = QNetworkCookie(k.encode('utf-8'), v.encode('utf-8'))
+                        q_cookie.setDomain("." + current_domain)
+                        q_cookie.setPath("/")
+                        key = f"{current_domain}:{k}:/"
+                        self.extracted_cookies_map[key] = q_cookie
+
+            # 2. CookieStoreの全体ロードを開始
+            self.cookie_store.loadAllCookies()
+        except Exception:
+            pass
+
+        # 破棄されないようインスタンスタイマーで安全に書き込みを遅延呼び出し
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self.write_cookies)
+        self._save_timer.start(500)
 
     def write_cookies(self):
-        # 静寂タイマー・絶対上限タイマーのどちらが先に発火しても呼ばれうるため、
-        # 実際の書き込みは一度だけに制限する。
-        if getattr(self, "_cookies_written", False):
+        if self._is_closing:
             return
-        self._cookies_written = True
-        if hasattr(self, "_cookie_quiet_timer"):
-            self._cookie_quiet_timer.stop()
-        if hasattr(self, "_cookie_hard_limit_timer"):
-            self._cookie_hard_limit_timer.stop()
+
+        if not self.extracted_cookies_map:
+            QMessageBox.warning(self, L("dlg_warn"), 
+                "ブラウザから有効なCookieを取得できませんでした。\nログイン完了後、サイト内のリンク（HomeやFavorites等）をクリックしてから再度お試しください。"
+                if CURRENT_LANG == "ja" else "No cookies captured. Please navigate within the site and try again.")
+            self.btn_save_cookie.setEnabled(True)
+            self.btn_save_cookie.setText("Cookieを保存して閉じる" if CURRENT_LANG == "ja" else "Save Cookies & Close")
+            return
 
         lines = ["# Netscape HTTP Cookie File", "# This is a generated file!  Do not edit.", ""]
-        for c in self.extracted_cookies:
+        for c in list(self.extracted_cookies_map.values()):
             domain = c.domain()
-            path = c.path()
+            if not domain:
+                domain = ".pawchive.pw"
+            path = c.path() or "/"
             secure = "TRUE" if c.isSecure() else "FALSE"
             expires = str(c.expirationDate().toSecsSinceEpoch()) if not c.isSessionCookie() else "0"
             name = bytearray(c.name()).decode('utf-8', errors='ignore')
@@ -2036,16 +2209,27 @@ class CookieLoginDialog(QDialog):
         cookie_path = user_data_path("cookies.txt")
         try:
             with open(cookie_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines))
-            if self.parent_gui:
-                self.parent_gui.widgets_map["--cookies"]["widget"].setText(cookie_path)
+                f.write("\n".join(lines) + "\n")
+
+            if self.parent_gui and not sip.isdeleted(self.parent_gui):
+                if "--cookies" in self.parent_gui.widgets_map:
+                    self.parent_gui.widgets_map["--cookies"]["widget"].setText(cookie_path)
                 if self.cb_never_show.isChecked():
                     self.parent_gui.config["skip_cookie_warning"] = True
                     self.parent_gui.save_config()
+                if hasattr(self.parent_gui, "log"):
+                    self.parent_gui.log("SYS", f"Cookieファイルを更新しました ({len(self.extracted_cookies_map)} 件)")
+
+            self._is_closing = True
+            self.accept()
         except Exception as e:
             QMessageBox.critical(self, L("dlg_err"), f"Failed to save cookies: {e}")
+            self.btn_save_cookie.setEnabled(True)
+            self.btn_save_cookie.setText("Cookieを保存して閉じる" if CURRENT_LANG == "ja" else "Save Cookies & Close")
 
-        self.accept()
+    def closeEvent(self, event):
+        self._is_closing = True
+        super().closeEvent(event)
 
 class MigrationDialog(QDialog):
     def __init__(self, parent=None):
@@ -2441,13 +2625,22 @@ link.Save
         widget = QWidget()
         layout = QVBoxLayout(widget)
         
-        # 1段目: 画像検索（本家UI）起動ボタン
+        # 1段目: ボタンエリア（横並びで配置）
+        btn_layout = QHBoxLayout()
+
         btn_img_search = QPushButton(L("btn_img_search"))
         btn_img_search.setStyleSheet("padding: 8px; font-weight: bold; font-size: 14px; margin-bottom: 5px;")
         btn_img_search.clicked.connect(self.open_image_search_dialog)
-        layout.addWidget(btn_img_search)
+        btn_layout.addWidget(btn_img_search)
+
+        self.btn_fav_search = QPushButton("⭐ お気に入りから選んで追加" if CURRENT_LANG == "ja" else "⭐ Add from Favorites")
+        self.btn_fav_search.setStyleSheet("padding: 8px; font-weight: bold; font-size: 14px; margin-bottom: 5px;")
+        self.btn_fav_search.clicked.connect(self.open_favorites_search_dialog)
+        btn_layout.addWidget(self.btn_fav_search)
+
+        layout.addLayout(btn_layout)
         
-        # 2段目: 超高速テキスト検索コントロール
+        # 2段目: 超高速テキスト検索コントロール（元コードのまま）
         search_layout = QHBoxLayout()
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("クリエイター名やIDを素早くテキスト検索..." if CURRENT_LANG == "ja" else "Fast text search by name or ID...")
@@ -2713,6 +2906,40 @@ link.Save
 
         self.search_dlg = ImageSearchDialog(self)
         self.search_dlg.show()
+
+    def open_favorites_search_dialog(self):
+        cookie_file = self.widgets_map["--cookies"]["widget"].text().strip()
+        if not cookie_file or not os.path.exists(cookie_file):
+            QMessageBox.warning(
+                self, L("dlg_warn"), 
+                "お気に入り情報を取得するには、ログイン済みのクッキーファイル(--cookies)を指定してください。" 
+                if CURRENT_LANG == "ja" else "Please specify a valid cookie file (--cookies) to fetch favorites."
+            )
+            return
+
+        self.btn_fav_search.setEnabled(False)
+        self.btn_fav_search.setText("取得中..." if CURRENT_LANG == "ja" else "Fetching...")
+
+        self.fav_worker = FavoritesFetchWorker(cookie_file, waf_cookies=self.waf_cookies)
+        
+        def on_finished(favorites, errors):
+            self.btn_fav_search.setEnabled(True)
+            self.btn_fav_search.setText("⭐ お気に入りから選んで追加" if CURRENT_LANG == "ja" else "⭐ Add from Favorites")
+            
+            if errors:
+                err_text = "\n".join(errors)
+                QMessageBox.warning(self, "Favorites Fetch Result", f"一部のサイトで取得に失敗しました(未ログイン等):\n{err_text}")
+            
+            if not favorites:
+                if not errors:
+                    QMessageBox.information(self, "Favorites", "お気に入りに登録されているクリエイターが見つかりませんでした。" if CURRENT_LANG == "ja" else "No favorite creators found.")
+                return
+            
+            self.fav_dlg = ImageSearchDialog(parent=self, data_source=favorites, is_favorites_mode=True)
+            self.fav_dlg.show()
+
+        self.fav_worker.finished_signal.connect(on_finished)
+        self.fav_worker.start()
 
     def open_migration_tool(self):
         if not HAS_WEBENGINE:
@@ -3072,8 +3299,12 @@ link.Save
     def build_base_args(self):
         args = []
         for arg, data in self.widgets_map.items():
-            if arg in ["--dirname-pattern", "--cookies", "--fetch-previews", "--preview-concurrency", "--disable-socks-auto", "--use-socks5h", "--proxy-report", "--auto-update", "--desktop-notify"]: continue
-            if arg in ["--kemono-fav-posts", "--coomer-fav-posts", "--pawchive-fav-posts", "--kemono-fav-users", "--coomer-fav-users", "--pawchive-fav-users"]: continue
+            # 1. 独自処理を行う引数や特殊フラグを除外
+            if arg in ["--dirname-pattern", "--cookies", "--fetch-previews", "--preview-concurrency", "--disable-socks-auto", "--use-socks5h", "--proxy-report", "--auto-update", "--desktop-notify"]: 
+                continue
+            # 2. お気に入り系引数（CLI未対応のPawchive関連を含む）をbase_argsから完全に除外
+            if arg in ["--kemono-fav-posts", "--coomer-fav-posts", "--pawchive-fav-posts", "--kemono-fav-users", "--coomer-fav-users", "--pawchive-fav-users"]: 
+                continue
 
             if data["type"] == "bool":
                 if data["widget"].isChecked(): args.append(arg)
@@ -3234,6 +3465,13 @@ link.Save
         self.is_paused = False
         self.log("SYS", L("msg_start"))
         
+        if not hasattr(self, "api_stop_event"):
+            self.api_stop_event = threading.Event()
+        self.api_stop_event.clear()
+
+        if hasattr(self, "api_pool"):
+            self.api_pool.setMaxThreadCount(2)
+        
         for tw in self.task_widgets.values():
             self.task_layout.removeWidget(tw)
             tw.deleteLater()
@@ -3258,7 +3496,76 @@ link.Save
         new_queue = []
         self.active_api_fetches = 0
         
+        # 1. テキストボックスに入力されたURLの取得
         urls = [u.strip() for u in self.text_urls.toPlainText().splitlines() if u.strip()]
+
+        # 2. URL入力が空の場合にのみ、お気に入り一括取得処理を実行（URL入力がある場合はスキップ）
+        if not urls:
+            cookie_file = self.widgets_map["--cookies"]["widget"].text().strip()
+            pawchive_fav_posts = self.widgets_map.get("--pawchive-fav-posts", {}).get("widget", QCheckBox()).isChecked()
+            pawchive_fav_users = self.widgets_map.get("--pawchive-fav-users", {}).get("widget", QLineEdit()).text().strip()
+
+            if (pawchive_fav_posts or pawchive_fav_users) and cookie_file and os.path.exists(cookie_file):
+                try:
+                    cookie_dict = {}
+                    with open(cookie_file, "r", encoding="utf-8") as f:
+                        for line in f:
+                            if line.startswith("#") or not line.strip(): 
+                                continue
+                            p = line.strip().split("\t")
+                            if len(p) >= 7:
+                                domain = p[0].lower().lstrip(".")
+                                if "pawchive.pw" in domain or domain.endswith("pawchive.pw"):
+                                    cookie_dict[p[5]] = p[6]
+                    
+                    cookie_str = "; ".join([f"{k}={v}" for k, v in cookie_dict.items()])
+                    active_cookie = self.waf_cookies.get("pawchive.pw") or cookie_str
+
+                    if not active_cookie:
+                        self.log("SYS", "[Pawchive] エラー: クッキーファイル内に pawchive.pw のログインセッションが見つかりません。")
+                    else:
+                        headers = {
+                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                            'Accept': 'application/json',
+                            'Referer': 'https://pawchive.pw/',
+                            'Cookie': active_cookie
+                        }
+
+                        self.log("SYS", "[Pawchive] お気に入りクリエイター一覧を取得中...")
+                        req = urllib.request.Request("https://pawchive.pw/api/v1/account/favorites?type=artist", headers=headers)
+                        with urllib.request.urlopen(req, timeout=10) as res:
+                            fav_artists_data = json.loads(res.read().decode('utf-8'))
+
+                        self.log("SYS", f"[Pawchive] {len(fav_artists_data)} 名のお気に入りクリエイターを検出しました。全投稿を展開します。")
+
+                        for item in fav_artists_data:
+                            service = item.get("service", "")
+                            user_id = str(item.get("id", ""))
+                            artist_name = item.get("name", user_id)
+
+                            if pawchive_fav_users and pawchive_fav_users.lower() != "all" and service.lower() != pawchive_fav_users.lower():
+                                continue
+
+                            creator_url = f"https://pawchive.pw/{service}/user/{user_id}"
+
+                            self.active_api_fetches += 1
+                            worker = CreatorFetchWorker(
+                                creator_url, "pawchive.pw", service, user_id, artist_name,
+                                max_retry=self.widgets_map["--retry"]["widget"].value(),
+                                waf_cookies=self.waf_cookies,
+                                stop_event=self.api_stop_event
+                            )
+                            worker.signals.log.connect(self.log)
+                            worker.signals.finished.connect(self.on_creator_fetched)
+                            worker.signals.waf_warning.connect(self.on_creator_fetch_waf_warning)
+                            self.api_pool.start(worker)
+
+                except urllib.error.HTTPError as e:
+                    self.log("SYS", f"[Pawchive] お気に入り取得エラー: HTTP Error {e.code}: {e.reason}")
+                except Exception as e:
+                    self.log("SYS", f"[Pawchive] お気に入り取得エラー: {e}")
+
+        # 3. テキストボックスURL（または展開されたURL）からタスクキューの生成
         for u in urls:
             m_post = re.search(r'https://([^/]+)/([^/]+)/user/([^/]+)/post/([^/]+)', u)
             m_creator = re.search(r'https://([^/]+)/([^/]+)/user/([^/]+)/?$', u)
@@ -3270,9 +3577,12 @@ link.Save
                 domain, service, user_id = m_creator.groups()
                 ext_name = fetch_creator_name(u)
                 self.active_api_fetches += 1
-                worker = CreatorFetchWorker(u, domain, service, user_id, ext_name,
-                                             max_retry=self.widgets_map["--retry"]["widget"].value(),
-                                             waf_cookies=self.waf_cookies)
+                worker = CreatorFetchWorker(
+                    u, domain, service, user_id, ext_name,
+                    max_retry=self.widgets_map["--retry"]["widget"].value(),
+                    waf_cookies=self.waf_cookies,
+                    stop_event=self.api_stop_event
+                )
                 worker.signals.log.connect(self.log)
                 worker.signals.finished.connect(self.on_creator_fetched)
                 worker.signals.waf_warning.connect(self.on_creator_fetch_waf_warning)
@@ -3281,20 +3591,22 @@ link.Save
                 task_id = hashlib.md5(u.encode('utf-8')).hexdigest()[:8]
                 new_queue.append({"id": task_id, "type": "url", "target": u, "status": "pending"})
             
+        # 4. CLI本体側のお気に入りオプション（URL未入力時のみCLIに渡す）
         fav_args = []
-        if self.widgets_map["--kemono-fav-posts"]["widget"].isChecked(): fav_args.append("--kemono-fav-posts")
-        if self.widgets_map["--coomer-fav-posts"]["widget"].isChecked(): fav_args.append("--coomer-fav-posts")
-        if self.widgets_map["--pawchive-fav-posts"]["widget"].isChecked(): fav_args.append("--pawchive-fav-posts")
-        k_users = self.widgets_map["--kemono-fav-users"]["widget"].text().strip()
-        if k_users: fav_args.extend(["--kemono-fav-users", k_users])
-        c_users = self.widgets_map["--coomer-fav-users"]["widget"].text().strip()
-        if c_users: fav_args.extend(["--coomer-fav-users", c_users])
-        p_users = self.widgets_map["--pawchive-fav-users"]["widget"].text().strip()
-        if p_users: fav_args.extend(["--pawchive-fav-users", p_users])
-        
-        if fav_args:
-            fav_id = hashlib.md5(str(fav_args).encode('utf-8')).hexdigest()[:8]
-            new_queue.append({"id": fav_id, "type": "favorites", "args": fav_args, "status": "pending"})
+        if not urls:
+            if self.widgets_map.get("--kemono-fav-posts", {}).get("widget", QCheckBox()).isChecked(): 
+                fav_args.append("--kemono-fav-posts")
+            if self.widgets_map.get("--coomer-fav-posts", {}).get("widget", QCheckBox()).isChecked(): 
+                fav_args.append("--coomer-fav-posts")
+
+            k_users = self.widgets_map.get("--kemono-fav-users", {}).get("widget", QLineEdit()).text().strip()
+            if k_users: fav_args.extend(["--kemono-fav-users", k_users])
+            c_users = self.widgets_map.get("--coomer-fav-users", {}).get("widget", QLineEdit()).text().strip()
+            if c_users: fav_args.extend(["--coomer-fav-users", c_users])
+            
+            if fav_args:
+                fav_id = hashlib.md5(str(fav_args).encode('utf-8')).hexdigest()[:8]
+                new_queue.append({"id": fav_id, "type": "favorites", "args": fav_args, "status": "pending"})
             
         if not new_queue and self.active_api_fetches == 0:
             QMessageBox.warning(self, L("dlg_warn"), L("msg_no_url"))
@@ -3446,15 +3758,32 @@ link.Save
                                 break
                 self._smart_merge_move(src_path, dst_path, failed_items)
             else:
+                # ファイル移動の安全化：既存ファイルがある場合は一時退避し、移動成功後に破棄
+                backup_path = None
                 try:
                     if os.path.exists(dst_path):
-                        os.remove(dst_path)
+                        backup_path = dst_path + f".tmp_merge_bak_{os.getpid()}"
+                        if os.path.exists(backup_path):
+                            os.remove(backup_path)
+                        os.rename(dst_path, backup_path)
+
                     shutil.move(src_path, dst_path)
+
+                    # 移動成功時はバックアップを削除
+                    if backup_path and os.path.exists(backup_path):
+                        os.remove(backup_path)
+
                 except Exception as e:
-                    # 1ファイルの失敗(ロック中など)でバッチ全体を中断させず、
-                    # 失敗した事実は握りつぶさず記録して次のファイルへ進む。
-                    # (呼び出し元はfailed_itemsが空でない限りstagingを削除してはいけない)
+                    # 移動失敗時は元のファイルを復元し、エラー記録して続行
+                    if backup_path and os.path.exists(backup_path):
+                        try:
+                            if os.path.exists(dst_path):
+                                os.remove(dst_path)
+                            os.rename(backup_path, dst_path)
+                        except Exception:
+                            pass
                     failed_items.append((src_path, str(e)))
+
         return failed_items
 
     def finish_all_tasks(self):
@@ -3704,26 +4033,31 @@ link.Save
     def stop_all(self, auto_finish=False):
         is_auto = (auto_finish is True)
 
-        # 1. キュータイマーと実行フラグの停止
+        # 1. APIワーカーへの即時中断シグナル発行と待機キューの全破棄
+        if hasattr(self, "api_stop_event"):
+            self.api_stop_event.set()
+        if hasattr(self, "api_pool"):
+            self.api_pool.clear()
+        self.active_api_fetches = 0
+
+        # 2. キュータイマーと実行フラグの停止
         self.queue_timer.stop()
         self.is_running = False
 
-        # 2. 自動完了時以外のみ「安全に停止しています...」ログを出力
         if not is_auto:
             self.log("SYS", L("msg_stop"))
 
-        # 3. 動作中の全ワーカーを一時停止解除した上で確実に停止
+        # 3. 動作中の全CLIダウンロードプロセスを停止
         for worker in list(self.active_workers.values()):
             if self.is_paused:
                 worker.resume()
             worker.stop()
 
-        # 4. 一時停止状態のリセットとプロキシレポートの出力
+        # 4. 状態リセット
         self.is_paused = False
         self.btn_pause.setText(L("btn_pause"))
         self.write_proxy_report()
 
-        # 5. ボタンUIの状態更新（最後にまとめて反映）
         self.btn_start.setEnabled(True)
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
