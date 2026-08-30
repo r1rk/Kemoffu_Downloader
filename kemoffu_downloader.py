@@ -16,6 +16,7 @@ import random
 import math
 import time
 import shlex
+import html
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QTabWidget, QLabel, QLineEdit,
@@ -25,7 +26,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QScrollArea, QDialog, QGridLayout, QSizePolicy, QTextBrowser, QFrame, QListWidget, QListWidgetItem)
 from PyQt6.QtCore import (Qt, QProcess, QTimer, pyqtSignal, QObject, QByteArray, 
                           QUrl, QThread, QRunnable, QThreadPool, QMimeData, QRectF,
-                          QPropertyAnimation, QEasingCurve, QPoint)
+                          QPropertyAnimation, QEasingCurve, QPoint, QFileSystemWatcher)
 from PyQt6.QtGui import QPalette, QColor, QTextCursor, QDesktopServices, QPixmap, QIcon, QDrag, QPainter, QPen, QBrush, QPainterPath
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PyQt6 import sip
@@ -141,7 +142,8 @@ TEXTS = {
         "selall": "すべて選択 (Select All)", "theme": "UIテーマ:",
         "theme_auto": "自動 (システム追従)", "theme_dark": "ダークテーマ", "theme_light": "ライトテーマ",
         "urls_ph": "https://kemono.cr/patreon/user/1234567\nhttps://pawchive.pw/fanbox/user/1234567",
-        "proxies_ph": "プロキシを使用しない場合は空欄\nIP:Port@User:Pass に対応\n※Socksプロキシは必ず socks5://... から入力してください",
+        "proxies_ph": "プロキシを使用しない場合は空欄\nIP:Port@User:Pass に対応\n※ socks5h://, socks5://, http://, https://, またはスキームなし(自動付与)に対応",
+        "lbl_urls": "ダウンロード対象 URL (1行に1つ)", "lbl_proxies": "プロキシリスト (オプション)",
         "lbl_urls": "ダウンロード対象 URL (1行に1つ)", "lbl_proxies": "プロキシリスト (オプション)",
         "lbl_max_proc": "最大並行プロセス数:", "lbl_override": "保存先ルートフォルダを上書き指定する:",
         "btn_browse": "参照...", "btn_start": "ダウンロード開始", "btn_pause": "一時停止",
@@ -201,7 +203,7 @@ TEXTS = {
         "selall": "Select All", "theme": "UI Theme:",
         "theme_auto": "Auto (System)", "theme_dark": "Dark Theme", "theme_light": "Light Theme",
         "urls_ph": "https://kemono.cr/patreon/user/12345678\nhttps://pawchive.pw/fanbox/user/12345678",
-        "proxies_ph": "Leave blank if not using proxy\nSupports IP:Port@User:Pass formats\n* SOCKS proxies must specify socks5://...",
+        "proxies_ph": "Leave blank if not using proxies\nSupports IP:Port@User:Pass\n* Supports socks5h://, socks5://, http://, https://, or scheme-less",
         "lbl_urls": "Target URLs (One per line)", "lbl_proxies": "Proxy List (Optional)",
         "lbl_max_proc": "Max Concurrent Processes:", "lbl_override": "Override base destination folder:",
         "btn_browse": "Browse...", "btn_start": "Start Download", "btn_pause": "Pause",
@@ -262,7 +264,8 @@ def L(key):
 
 def normalize_proxy(proxy_str, disable_auto_socks=False, use_socks5h=True):
     p = proxy_str.strip()
-    if not p: return ""
+    if not p:
+        return ""
     scheme = "http://"
 
     has_scheme = False
@@ -270,7 +273,7 @@ def normalize_proxy(proxy_str, disable_auto_socks=False, use_socks5h=True):
         scheme_match = re.match(r'^([a-zA-Z0-9]+)://', p)
         if scheme_match:
             has_scheme = True
-            scheme = scheme_match.group(1) + "://"
+            scheme = scheme_match.group(1).lower() + "://"
             p = p[len(scheme):]
 
     if not has_scheme and not disable_auto_socks:
@@ -287,6 +290,7 @@ def normalize_proxy(proxy_str, disable_auto_socks=False, use_socks5h=True):
             p = f"{part2}@{part1}"
         else:
             p = f"{part1}@{part2}"
+
     return scheme + p
 
 def mask_proxy_for_display(proxy_str):
@@ -298,13 +302,31 @@ def mask_proxy_for_display(proxy_str):
 def fetch_creator_name(url):
     try:
         match = re.search(r'(https://[^/]+/[^/]+/user/[^/]+)', url)
-        if not match: return None
+        if not match:
+            return None
         user_url = match.group(1)
 
-        req = urllib.request.Request(user_url, headers={'User-Agent': 'Mozilla/5.0'})
-        html = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
-        m = re.search(r'<title>Posts of (.*?) from', html)
-        if m: return m.group(1).strip()
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
+        }
+        req = urllib.request.Request(user_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as response:
+            raw = response.read()
+            charset = response.headers.get_content_charset() or 'utf-8'
+            page_html = raw.decode(charset, errors='replace')
+
+        # パターン1: "Posts of {name} from ..."
+        m = re.search(r'<title[^>]*>\s*Posts\s+of\s+(.*?)\s+from', page_html, re.IGNORECASE | re.DOTALL)
+        if m:
+            return html.unescape(m.group(1).strip())
+
+        # パターン2: "{name} | {service} | {site}" 等の汎用タイトル形式
+        m2 = re.search(r'<title[^>]*>\s*(.*?)\s*\|', page_html, re.IGNORECASE | re.DOTALL)
+        if m2:
+            return html.unescape(m2.group(1).strip())
+
     except Exception:
         pass
     return None
@@ -1771,6 +1793,13 @@ class WorkerProcess(QObject):
         script_dir = os.path.dirname(self.kemono_dl_path) or APP_DIR
         self.process.setWorkingDirectory(script_dir)
 
+        # exe環境下での文字化け防止: 子プロセスの入出力とPython動作を強制的にUTF-8へ固定
+        from PyQt6.QtCore import QProcessEnvironment
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONIOENCODING", "utf-8")
+        env.insert("PYTHONUTF8", "1")
+        self.process.setProcessEnvironment(env)
+
         program, prefix_args = build_launch_command(self.kemono_dl_path, self.python_executable)
         self.process.start(program, prefix_args + args)
         self.watchdog_timer.start(5000)
@@ -1779,9 +1808,7 @@ class WorkerProcess(QObject):
         data = self.process.readAllStandardOutput()
         self.buffer.append(data)
 
-        # 改行が来ないまま大量のデータが溜まり続けるとメモリを圧迫するため上限を設ける。
-        # 通常のCLI出力は行単位で改行を伴うので、ここに達するのは異常系(バイナリ混入等)のみの想定。
-        MAX_BUFFER_SIZE = 10 * 1024 * 1024  # 10MB
+        MAX_BUFFER_SIZE = 10 * 1024 * 1024
         if self.buffer.size() > MAX_BUFFER_SIZE:
             self.log_signal.emit(self.task_id, "警告: 改行のない出力が異常に大きいためバッファを破棄しました。" if CURRENT_LANG == "ja" else "Warning: discarded buffer due to abnormally large output with no line break.")
             self.buffer.clear()
@@ -1793,10 +1820,16 @@ class WorkerProcess(QObject):
             n_idx = self.buffer.indexOf(b'\n')
             
             idxs = [i for i in (rn_idx, r_idx, n_idx) if i != -1]
-            if not idxs: break
+            if not idxs:
+                break
                 
             split_idx = min(idxs)
-            line = self.buffer.left(split_idx).data().decode('utf-8', errors='replace')
+            # 生バイト列を抽出し、確実にUTF-8として安全デコード
+            raw_bytes = bytes(self.buffer.left(split_idx))
+            try:
+                line = raw_bytes.decode('utf-8')
+            except UnicodeDecodeError:
+                line = raw_bytes.decode('utf-8', errors='replace')
             
             is_progress = False
             if split_idx == r_idx and (rn_idx == -1 or r_idx < rn_idx):
@@ -2992,18 +3025,115 @@ link.Save
             self.history_text.setPlainText(L("msg_no_history"))
 
     def load_proxies_from_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, L("msg_load_proxy"), "", "Text Files (*.txt);;All Files (*)")
-        if path:
-            try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                current = self.text_proxies.toPlainText().strip()
-                if current:
-                    self.text_proxies.setPlainText(current + "\n" + content)
-                else:
-                    self.text_proxies.setPlainText(content)
-            except Exception as e:
-                QMessageBox.warning(self, L("dlg_err"), f"{L('msg_load_err')}:\n{e}")
+        """ファイル選択ダイアログを開いてプロキシを読み込み、ファイル監視を設定"""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "プロキシリストを選択" if CURRENT_LANG == "ja" else "Select Proxy List",
+            APP_DIR,
+            "Text Files (*.txt);;All Files (*)"
+        )
+        if not file_path:
+            return
+
+        self._set_active_proxy_file(file_path, auto_reload=True)
+
+    def _set_active_proxy_file(self, file_path, auto_reload=True):
+        """プロキシファイルの監視登録、UI更新、タイマー更新"""
+        self.config["loaded_proxy_file"] = file_path
+        self.config["last_loaded_proxy_file"] = file_path
+        self.save_config()
+
+        # 既存の監視対象をクリア
+        existing_files = self.proxy_file_watcher.files()
+        if existing_files:
+            self.proxy_file_watcher.removePaths(existing_files)
+        
+        if os.path.exists(file_path):
+            self.proxy_file_watcher.addPath(file_path)
+            self.btn_reload_proxies.setEnabled(True)
+            self.btn_clear_proxy_file.setEnabled(True)
+            self.btn_resume_proxy_file.setEnabled(False)  # 同期中は再開ボタンを無効化
+            self.lbl_proxy_file_path.setText(f"📁 同期中: {os.path.basename(file_path)}")
+            self.lbl_proxy_file_path.setToolTip(file_path)
+            self.lbl_proxy_file_path.setVisible(True)
+
+            if auto_reload:
+                self.reload_proxies_file()
+            self.update_proxy_poll_timer()
+        else:
+            self.clear_proxy_file()
+
+    def clear_proxy_file(self):
+        """ファイル同期を解除して手動編集モードへ移行"""
+        existing_files = self.proxy_file_watcher.files()
+        if existing_files:
+            self.proxy_file_watcher.removePaths(existing_files)
+        
+        self.proxy_poll_timer.stop()
+        self.config["loaded_proxy_file"] = ""
+        self.save_config()
+
+        self.btn_reload_proxies.setEnabled(False)
+        self.btn_clear_proxy_file.setEnabled(False)
+        
+        # 過去のパス履歴があれば同期再開ボタンを有効化
+        last_file = self.config.get("last_loaded_proxy_file", "")
+        self.btn_resume_proxy_file.setEnabled(bool(last_file and os.path.exists(last_file)))
+
+        self.lbl_proxy_file_path.setVisible(False)
+        self.lbl_proxy_file_path.setText("")
+        self.log("SYS", "プロキシファイルの同期を解除しました (手動入力モード)。" if CURRENT_LANG == "ja" else "Proxy file unlinked (Manual mode).")
+
+    def resume_proxy_sync(self):
+        """前回設定されていたファイルパスから同期を再開"""
+        last_file = self.config.get("last_loaded_proxy_file", "")
+        if not last_file or not os.path.exists(last_file):
+            self.log("SYS", "前回のプロキシファイルが見つかりません。再同期に失敗しました。" if CURRENT_LANG == "ja" else "Previous proxy file not found. Failed to resume sync.")
+            self.btn_resume_proxy_file.setEnabled(False)
+            return
+
+        self._set_active_proxy_file(last_file, auto_reload=True)
+        self.log("SYS", f"プロキシファイルの同期を再開しました: {os.path.basename(last_file)}" if CURRENT_LANG == "ja" else f"Resumed proxy sync: {os.path.basename(last_file)}")
+   
+    def reload_proxies_file(self):
+        """監視中・選択中のプロキシファイルを再読み込み（空行を排除）"""
+        file_path = self.config.get("loaded_proxy_file", "")
+        if not file_path or not os.path.exists(file_path):
+            return
+
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                lines = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
+
+            self.text_proxies.setPlainText("\n".join(lines))
+            self.log("SYS", f"プロキシリストを更新しました ({len(lines)} 件): {os.path.basename(file_path)}")
+        except Exception as e:
+            self.log("SYS", f"プロキシファイルの読み込みエラー: {e}")
+
+    def _on_proxy_file_auto_changed(self, path):
+        """外部ツール等によるファイル変更検知（即時同期設定が有効な場合のみ実行）"""
+        if not hasattr(self, "cb_proxy_auto_sync") or not self.cb_proxy_auto_sync.isChecked():
+            return
+        QTimer.singleShot(200, lambda: self._rearm_and_reload(path))
+
+    def _rearm_and_reload(self, path):
+        if os.path.exists(path):
+            if path not in self.proxy_file_watcher.files():
+                self.proxy_file_watcher.addPath(path)
+            self.reload_proxies_file()
+
+    def update_proxy_poll_timer(self):
+        """定期更新タイマーのインターバル更新"""
+        if not hasattr(self, "spin_proxy_interval") or not hasattr(self, "proxy_poll_timer"):
+            return
+
+        interval_min = self.spin_proxy_interval.value()
+        file_path = self.config.get("loaded_proxy_file", "")
+
+        if interval_min > 0 and file_path and os.path.exists(file_path):
+            self.proxy_poll_timer.start(interval_min * 60 * 1000)
+        else:
+            self.proxy_poll_timer.stop()        
 
     def build_option_tabs(self):
         tab_names = {
@@ -3030,16 +3160,74 @@ link.Save
             layout = QVBoxLayout(content_widget)
             
             if key == "Tab_Proxy":
+                # ファイル操作ボタンバー
                 proxy_btn_layout = QHBoxLayout()
                 self.btn_load_proxies = QPushButton(L("btn_load_proxies"))
                 self.btn_load_proxies.clicked.connect(self.load_proxies_from_file)
                 proxy_btn_layout.addWidget(self.btn_load_proxies)
+
+                self.btn_reload_proxies = QPushButton("🔄 最新に更新" if CURRENT_LANG == "ja" else "🔄 Reload")
+                self.btn_reload_proxies.setToolTip("読み込み元ファイルを今すぐ再読み込みして最新化します" if CURRENT_LANG == "ja" else "Reload from proxy file immediately")
+                self.btn_reload_proxies.clicked.connect(self.reload_proxies_file)
+                self.btn_reload_proxies.setEnabled(False)
+                proxy_btn_layout.addWidget(self.btn_reload_proxies)
+
+                self.btn_clear_proxy_file = QPushButton("❌ 同期解除" if CURRENT_LANG == "ja" else "❌ Unlink")
+                self.btn_clear_proxy_file.setToolTip("ファイルとの同期を解除し、現在のプロキシ一覧を手動編集モードにします" if CURRENT_LANG == "ja" else "Unlink file sync and enable manual editing")
+                self.btn_clear_proxy_file.clicked.connect(self.clear_proxy_file)
+                self.btn_clear_proxy_file.setEnabled(False)
+                proxy_btn_layout.addWidget(self.btn_clear_proxy_file)
+
+                self.btn_resume_proxy_file = QPushButton("🔗 同期再開" if CURRENT_LANG == "ja" else "🔗 Resume Sync")
+                self.btn_resume_proxy_file.setToolTip("前回同期していたプロキシファイルから同期を再開します" if CURRENT_LANG == "ja" else "Resume sync from last used proxy file")
+                self.btn_resume_proxy_file.clicked.connect(self.resume_proxy_sync)
+                self.btn_resume_proxy_file.setEnabled(False)
+                proxy_btn_layout.addWidget(self.btn_resume_proxy_file)
+                
                 proxy_btn_layout.addStretch()
                 layout.addLayout(proxy_btn_layout)
 
+                # 同期中のファイルパス表示
+                self.lbl_proxy_file_path = QLabel("")
+                self.lbl_proxy_file_path.setStyleSheet("color: #88c0d0; font-size: 10px;")
+                self.lbl_proxy_file_path.setVisible(False)
+                layout.addWidget(self.lbl_proxy_file_path)
+
+                # 自動同期設定バー（リアルタイム監視 / 定期同期間隔）
+                sync_settings_layout = QHBoxLayout()
+                
+                self.cb_proxy_auto_sync = QCheckBox("ファイル変更時に即時自動同期" if CURRENT_LANG == "ja" else "Auto-sync on file change")
+                self.cb_proxy_auto_sync.setChecked(True)
+                self.cb_proxy_auto_sync.setToolTip("外部ツール等によってファイルが更新された際、即座にプロキシ一覧を最新化します" if CURRENT_LANG == "ja" else "Automatically refresh list when the file is modified")
+                sync_settings_layout.addWidget(self.cb_proxy_auto_sync)
+
+                sync_settings_layout.addSpacing(15)
+
+                lbl_interval = QLabel("定期更新間隔(分):" if CURRENT_LANG == "ja" else "Interval (min):")
+                lbl_interval.setToolTip("指定した分数ごとにファイルを自動再読み込みします (0で無効)" if CURRENT_LANG == "ja" else "Reload file every X minutes (0 to disable)")
+                sync_settings_layout.addWidget(lbl_interval)
+
+                self.spin_proxy_interval = QSpinBox()
+                self.spin_proxy_interval.setRange(0, 1440)
+                self.spin_proxy_interval.setValue(0)
+                self.spin_proxy_interval.setSpecialValueText("0 (無効)" if CURRENT_LANG == "ja" else "0 (Disabled)")
+                self.spin_proxy_interval.valueChanged.connect(self.update_proxy_poll_timer)
+                sync_settings_layout.addWidget(self.spin_proxy_interval)
+
+                sync_settings_layout.addStretch()
+                layout.addLayout(sync_settings_layout)
+
+                # プロキシテキストエリア
                 self.text_proxies = LocalizedTextEdit()
-                self.text_proxies.setPlaceholderText(L("proxies_ph"))
+                self.text_proxies.setPlaceholderText(TEXTS[CURRENT_LANG]["proxies_ph"])
                 layout.addWidget(self.text_proxies)
+
+                # ウォッチャーおよび定期タイマーの初期化
+                self.proxy_file_watcher = QFileSystemWatcher(self)
+                self.proxy_file_watcher.fileChanged.connect(self._on_proxy_file_auto_changed)
+
+                self.proxy_poll_timer = QTimer(self)
+                self.proxy_poll_timer.timeout.connect(self.reload_proxies_file)
                 
                 options_layout = QVBoxLayout()
                 options_layout.setSpacing(5)
@@ -3261,6 +3449,13 @@ link.Save
         self.config["proxies"] = self.text_proxies.toPlainText()
         self.config["image_retry_count"] = self.spin_image_retry.value()
 
+        # プロキシ同期設定の保存
+        self.config["loaded_proxy_file"] = self.config.get("loaded_proxy_file", "")
+        if hasattr(self, "cb_proxy_auto_sync"):
+            self.config["proxy_auto_sync"] = self.cb_proxy_auto_sync.isChecked()
+        if hasattr(self, "spin_proxy_interval"):
+            self.config["proxy_sync_interval"] = self.spin_proxy_interval.value()
+
         for arg, data in self.widgets_map.items():
             if data["type"] == "bool":
                 self.config[arg] = data["widget"].isChecked()
@@ -3287,6 +3482,21 @@ link.Save
             if "theme" in self.config: self.combo_theme.setCurrentText(self.config["theme"])
             if "proxies" in self.config: self.text_proxies.setPlainText(self.config["proxies"])
             if "image_retry_count" in self.config: self.spin_image_retry.setValue(self.config["image_retry_count"])
+
+            # プロキシ同期設定の復元
+            if "proxy_auto_sync" in self.config and hasattr(self, "cb_proxy_auto_sync"):
+                self.cb_proxy_auto_sync.setChecked(self.config["proxy_auto_sync"])
+            if "proxy_sync_interval" in self.config and hasattr(self, "spin_proxy_interval"):
+                self.spin_proxy_interval.setValue(self.config["proxy_sync_interval"])
+
+            saved_proxy_file = self.config.get("loaded_proxy_file", "")
+            if saved_proxy_file and os.path.exists(saved_proxy_file):
+                self._set_active_proxy_file(saved_proxy_file, auto_reload=False)
+            else:
+                # 未同期状態で起動した場合、過去パスが存在すれば再開ボタンを有効化
+                last_file = self.config.get("last_loaded_proxy_file", "")
+                if hasattr(self, "btn_resume_proxy_file"):
+                    self.btn_resume_proxy_file.setEnabled(bool(last_file and os.path.exists(last_file)))
 
             for arg, data in self.widgets_map.items():
                 if arg in self.config:
@@ -3338,45 +3548,119 @@ link.Save
         return args
 
     def resolve_kemono_dl_path(self):
-        # 1) 前回このダイアログで指定して保存済みのパスがあれば優先
+        # 1) 前回指定して保存済みのパスがあれば優先
         saved_path = self.config.get("kemono_dl_path", "")
         if saved_path and os.path.exists(saved_path):
             return saved_path
 
-        # 2) デフォルトの配置場所（GUI本体と同じフォルダ）
-        #    kemono-dl.py(スクリプト版)だけでなく、kemono-dl.exe(コンパイル済み版)が
-        #    置かれているケースにも対応する。
+        # 2) デフォルト配置場所（同一フォルダ内）の確認
         for default_name in ("kemono-dl.py", "kemono-dl.exe"):
             default_path = app_path(default_name)
             if os.path.exists(default_path):
                 return default_path
 
-        # 3) どちらにも無い場合はユーザーに手動で場所を指定してもらう
-        QMessageBox.warning(self, L("dlg_warn"), L("msg_kemono_dl_missing"))
-        chosen, _ = QFileDialog.getOpenFileName(
-            self, L("msg_kemono_dl_missing_title"), APP_DIR,
-            "kemono-dl (*.py *.exe);;Python Files (*.py);;Executable (*.exe);;All Files (*)"
+        # 3) 見つからない場合のダイアログ（自動ダウンロード / 手動指定 / キャンセル）
+        msg_box = QMessageBox(self)
+        msg_box.setIcon(QMessageBox.Icon.Question)
+        msg_box.setWindowTitle("kemono-dl が見つかりません" if CURRENT_LANG == "ja" else "kemono-dl Not Found")
+        
+        text_ja = (
+            "<b>kemono-dl.py（動作に必要な本体プログラム）が見つかりませんでした。</b><br><br>"
+            "配布元から必要なファイルを自動ダウンロードしてセットアップしますか？<br>"
+            "（手動で場所を指定する場合は「手動で選択」を押してください）"
         )
-        if not chosen:
+        text_en = (
+            "<b>kemono-dl.py could not be found.</b><br><br>"
+            "Would you like to automatically download and set it up from the repository?<br>"
+            "(Click 'Locate Manually' to choose an existing file on your PC)"
+        )
+        msg_box.setText(text_ja if CURRENT_LANG == "ja" else text_en)
+
+        btn_auto_download = msg_box.addButton("自動ダウンロード" if CURRENT_LANG == "ja" else "Auto Download", QMessageBox.ButtonRole.AcceptRole)
+        btn_manual_browse = msg_box.addButton("手動で選択..." if CURRENT_LANG == "ja" else "Locate Manually...", QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = msg_box.addButton(QMessageBox.StandardButton.Cancel)
+
+        msg_box.exec()
+        clicked_btn = msg_box.clickedButton()
+
+        if clicked_btn == btn_auto_download:
+            return self.download_and_setup_kemono_dl()
+        elif clicked_btn == btn_manual_browse:
+            chosen, _ = QFileDialog.getOpenFileName(
+                self, L("msg_kemono_dl_missing_title"), APP_DIR,
+                "kemono-dl (*.py *.exe);;Python Files (*.py);;Executable (*.exe);;All Files (*)"
+            )
+            if not chosen:
+                return None
+
+            chosen = os.path.abspath(chosen)
+            if chosen.lower().endswith('.py'):
+                src_dir = os.path.join(os.path.dirname(chosen), "src")
+                if not os.path.isdir(src_dir):
+                    reply = QMessageBox.question(
+                        self, L("dlg_warn"), L("msg_kemono_dl_src_missing"),
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                    )
+                    if reply == QMessageBox.StandardButton.No:
+                        return None
+
+            self.config["kemono_dl_path"] = chosen
+            self.save_config()
+            return chosen
+
+        return None
+
+    def download_and_setup_kemono_dl(self):
+        """GitHubリポジトリから kemono-dl の最新 zip アーカイブを取得して APP_DIR に展開する"""
+        import zipfile
+        zip_url = "https://github.com/L4cache/kemono-dl/archive/refs/heads/main.zip"
+        temp_zip_path = user_data_path("kemono_dl_download_temp.zip")
+
+        try:
+            self.log("SYS", "kemono-dl の本体ファイルをダウンロード中..." if CURRENT_LANG == "ja" else "Downloading kemono-dl core files...")
+            
+            # ZIPアーカイブのダウンロード
+            req = urllib.request.Request(zip_url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=30) as res, open(temp_zip_path, 'wb') as f:
+                f.write(res.read())
+
+            self.log("SYS", "ファイルを展開・配置しています..." if CURRENT_LANG == "ja" else "Extracting files...")
+
+            # ZIPを展開し、中身（kemono-dl.py および src フォルダ等）を APP_DIR に配置
+            with zipfile.ZipFile(temp_zip_path, 'r') as zip_ref:
+                for file_info in zip_ref.infolist():
+                    parts = file_info.filename.split('/', 1)
+                    if len(parts) > 1 and parts[1]:
+                        relative_path = parts[1]
+                        target_file_path = os.path.join(APP_DIR, relative_path)
+                        
+                        if file_info.is_dir():
+                            os.makedirs(target_file_path, exist_ok=True)
+                        else:
+                            os.makedirs(os.path.dirname(target_file_path), exist_ok=True)
+                            with zip_ref.open(file_info) as source, open(target_file_path, 'wb') as target:
+                                shutil.copyfileobj(source, target)
+
+            if os.path.exists(temp_zip_path):
+                os.remove(temp_zip_path)
+
+            downloaded_py_path = app_path("kemono-dl.py")
+            if os.path.exists(downloaded_py_path):
+                self.config["kemono_dl_path"] = downloaded_py_path
+                self.save_config()
+                self.log("SYS", "kemono-dl のセットアップが完了しました。" if CURRENT_LANG == "ja" else "kemono-dl setup completed.")
+                QMessageBox.information(self, "完了" if CURRENT_LANG == "ja" else "Completed", 
+                    "kemono-dl のセットアップが正常に完了しました。" if CURRENT_LANG == "ja" else "kemono-dl has been successfully downloaded and configured.")
+                return downloaded_py_path
+            else:
+                raise FileNotFoundError("展開後に kemono-dl.py が見つかりませんでした。")
+
+        except Exception as e:
+            if os.path.exists(temp_zip_path):
+                os.remove(temp_zip_path)
+            self.log("SYS", f"kemono-dl のダウンロードに失敗しました: {e}" if CURRENT_LANG == "ja" else f"Failed to download kemono-dl: {e}")
+            QMessageBox.critical(self, L("dlg_err"), f"ダウンロードに失敗しました:\n{e}")
             return None
-
-        chosen = os.path.abspath(chosen)
-
-        # srcフォルダの存在チェックは「Pythonスクリプトとして動かす場合」にのみ意味があるので、
-        # .exeを選んだ場合はスキップする(単体exe内に同梱されている想定)。
-        if chosen.lower().endswith('.py'):
-            src_dir = os.path.join(os.path.dirname(chosen), "src")
-            if not os.path.isdir(src_dir):
-                reply = QMessageBox.question(
-                    self, L("dlg_warn"), L("msg_kemono_dl_src_missing"),
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-                )
-                if reply == QMessageBox.StandardButton.No:
-                    return None
-
-        self.config["kemono_dl_path"] = chosen
-        self.save_config()
-        return chosen
 
     def resolve_python_executable(self, kemono_dl_path):
         # kemono-dl側が.exe(コンパイル済み)の場合はPython不要
@@ -3477,6 +3761,10 @@ link.Save
             tw.deleteLater()
         self.task_widgets.clear()
         
+        # プロキシファイルが指定されている場合は開始直前に最新化
+        if self.config.get("loaded_proxy_file") and os.path.exists(self.config.get("loaded_proxy_file")):
+            self.reload_proxies_file()
+
         proxies_raw = self.text_proxies.toPlainText().splitlines()
         
         disable_auto = False
@@ -3496,7 +3784,7 @@ link.Save
         new_queue = []
         self.active_api_fetches = 0
         
-        # 1. テキストボックスに入力されたURLの取得
+        # 1. テキストボックスに入力された通常URLの取得
         urls = [u.strip() for u in self.text_urls.toPlainText().splitlines() if u.strip()]
 
         # 2. URL入力が空の場合にのみ、お気に入り一括取得処理を実行（URL入力がある場合はスキップ）
