@@ -18,6 +18,12 @@ if "--internal-run-kemono-dl" in sys.argv:
     import builtins
     builtins.exit = sys.exit
     builtins.quit = sys.exit
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            if _stream is not None and hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     _app_root = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
     for _p in (os.getcwd(), _app_root):
         if _p and str(_p) not in sys.path:
@@ -2115,10 +2121,7 @@ class WorkerProcess(QObject):
             split_idx = min(idxs)
             # 生バイト列を抽出し、確実にUTF-8として安全デコード
             raw_bytes = bytes(self.buffer.left(split_idx))
-            try:
-                line = raw_bytes.decode('utf-8')
-            except UnicodeDecodeError:
-                line = raw_bytes.decode('utf-8', errors='replace')
+            line = raw_bytes.decode('utf-8', errors='replace')
             
             is_progress = False
             if split_idx == r_idx and (rn_idx == -1 or r_idx < rn_idx):
