@@ -2765,14 +2765,25 @@ class KemonoDLGUI(QMainWindow):
     def post_init_routines(self):
         if getattr(sys, "frozen", False) and "_MEI" in APP_DIR:
             self.log("SYS", L("warn_meipass_appdir"))
-        # 5) 起動時ログにエンジン版を出力
+        # 5) ログファイルへエンジン版を1行記録し、高度な設定タブのラベルへ反映（GUIログ欄には出さない）
         saved_path = self.config.get("kemono_dl_path", "")
         if saved_path and os.path.exists(saved_path):
             engine_dir = os.path.dirname(os.path.abspath(saved_path))
         else:
             engine_dir = APP_DIR
         engine_ver = self._read_kemono_dl_version(os.path.join(engine_dir, "src", "version.py")) or "unknown"
-        self.log("SYS", f"kemono-dl engine: {engine_ver} (commit {KEMONO_DL_COMMIT[:7]})")
+        engine_line = f"kemono-dl engine: {engine_ver} (commit {KEMONO_DL_COMMIT[:7]})"
+        if hasattr(self, "lbl_engine_version"):
+            self.lbl_engine_version.setText(
+                f"エンジン版: {engine_ver} (commit {KEMONO_DL_COMMIT[:7]})"
+                if CURRENT_LANG == "ja" else
+                f"Engine Version: {engine_ver} (commit {KEMONO_DL_COMMIT[:7]})"
+            )
+        try:
+            with open(user_data_path("kemoffu_gui.log"), "a", encoding="utf-8") as lf:
+                lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [SYS] {engine_line}\n")
+        except Exception:
+            pass
         if saved_path and os.path.exists(saved_path):
             self._warn_if_version_mismatch(saved_path)
         if not self.config.get("shortcut_prompt_shown", False):
@@ -2906,6 +2917,12 @@ link.Save
         self.spin_concurrency.setRange(1, 100)
         self.spin_concurrency.setValue(5)
         ctrl_layout.addWidget(self.spin_concurrency)
+        ctrl_layout.addWidget(QLabel("取り込み方式:" if CURRENT_LANG == "ja" else "Engine:"))
+        self.combo_engine = QComboBox()
+        self.combo_engine.addItem("kemono-dl", "kemono-dl")
+        self.combo_engine.addItem("Native", "native")
+        self.combo_engine.currentIndexChanged.connect(self._on_engine_changed)
+        ctrl_layout.addWidget(self.combo_engine)
         ctrl_layout.addStretch()
         self.lbl_native_notice = QLabel(
             "Native取り込み方式: [実験的] (未対応: kemono.cr / coomer.st, archive.txt, 一時停止/再開, --favorites 等)"
@@ -2920,6 +2937,7 @@ link.Save
             "New import engine (config.json engine=\"native\") is Experimental.\n"
             "Unsupported: kemono.cr / coomer.st, archive.txt integration, suspend/resume, some CLI options (--favorites/--dms/--comments, etc.)"
         )
+        self.lbl_native_notice.setVisible(False)
         ctrl_layout.addWidget(self.lbl_native_notice)
         main_layout.addLayout(ctrl_layout, 0)
 
@@ -3580,11 +3598,28 @@ link.Save
                     g_layout.addWidget(self.le_manual)
                     group.setLayout(g_layout)
                     layout.addWidget(group)
+
+                    ver_group = QGroupBox("バージョン情報" if CURRENT_LANG == "ja" else "Version Info")
+                    ver_layout = QVBoxLayout()
+                    self.lbl_engine_version = QLabel(
+                        f"エンジン版: (読込中) (commit {KEMONO_DL_COMMIT[:7]})"
+                        if CURRENT_LANG == "ja" else
+                        f"Engine Version: (loading) (commit {KEMONO_DL_COMMIT[:7]})"
+                    )
+                    self.lbl_engine_version.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                    ver_layout.addWidget(self.lbl_engine_version)
+                    ver_group.setLayout(ver_layout)
+                    layout.addWidget(ver_group)
                     
             layout.addStretch()
             scroll.setWidget(content_widget)
             base_layout.addWidget(scroll)
             self.tabs.addTab(base_widget, tab_title)
+
+    def _on_engine_changed(self, index=0):
+        is_native = (self.combo_engine.itemData(index) == "native")
+        self.lbl_native_notice.setVisible(is_native)
+        self.config["engine"] = "native" if is_native else "kemono-dl"
 
     def toggle_custom_dest(self, checked):
         self.edit_dest_dir.setEnabled(checked)
@@ -3689,6 +3724,8 @@ link.Save
         self.config["proxies"] = self.text_proxies.toPlainText()
         self.config["image_retry_count"] = self.spin_image_retry.value()
         self.config["browser_ua_mode"] = self.config.get("browser_ua_mode", "app")
+        if hasattr(self, "combo_engine"):
+            self.config["engine"] = self.combo_engine.currentData() or "kemono-dl"
 
         for arg, data in self.widgets_map.items():
             if data["type"] == "bool":
@@ -3717,6 +3754,11 @@ link.Save
             if "theme" in self.config: self.combo_theme.setCurrentText(self.config["theme"])
             if "proxies" in self.config: self.text_proxies.setPlainText(self.config["proxies"])
             if "image_retry_count" in self.config: self.spin_image_retry.setValue(self.config["image_retry_count"])
+            if hasattr(self, "combo_engine"):
+                eng = self.config.get("engine", "kemono-dl")
+                idx = self.combo_engine.findData(eng)
+                self.combo_engine.setCurrentIndex(idx if idx >= 0 else 0)
+                self._on_engine_changed(self.combo_engine.currentIndex())
 
             for arg, data in self.widgets_map.items():
                 if arg in self.config:
