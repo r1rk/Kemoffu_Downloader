@@ -240,6 +240,13 @@ def bundled_resource_path(*parts):
                 return candidate
     return None
 
+def resolve_resource_path(*parts):
+    """APP_DIR 直下を優先し、無ければ bundled_resource_path() (_internal) を返す。見つからなければ None。"""
+    p = app_path(*parts)
+    if os.path.exists(p):
+        return p
+    return bundled_resource_path(*parts)
+
 def build_launch_command(kemono_dl_path, python_executable=None):
     """QProcess.start()に渡す (program, prefix_args) を返す。
     戻り値の prefix_args は、呼び出し側で追加の引数リストの先頭に連結する。
@@ -4381,7 +4388,8 @@ link.Save
             if QSystemTrayIcon.isSystemTrayAvailable():
                 if not hasattr(self, "tray_icon") or not self.tray_icon:
                     self.tray_icon = QSystemTrayIcon(self)
-                    icon_pixmap = QPixmap(app_path("kemoffu_logo.png"))
+                    logo_path = resolve_resource_path("kemoffu_logo.png")
+                    icon_pixmap = QPixmap(logo_path) if logo_path else QPixmap(64, 64)
                     if icon_pixmap.isNull():
                         icon_pixmap = QPixmap(64, 64)
                         icon_pixmap.fill(QColor("#4CAF50"))
@@ -4659,15 +4667,16 @@ if __name__ == '__main__':
 
     # アプリケーションアイコン
     # EXEのアイコンとは別に、Qt側のウィンドウ/タスクバーアイコンとして設定する。
-    app_icon_path = app_path("kemoffu_icon.ico")
-    app_icon = QIcon(app_icon_path)
-    if not app_icon.isNull():
-        app.setWindowIcon(app_icon)
-    
+    app_icon_path = resolve_resource_path("kemoffu_icon.ico")
+    if app_icon_path:
+        app_icon = QIcon(app_icon_path)
+        if not app_icon.isNull():
+            app.setWindowIcon(app_icon)
+
     # CWD(カレントディレクトリ)依存だと、exeと別の作業フォルダから起動された場合や
     # PyInstaller --onefile 展開時に画像が見つからなくなるため、APP_DIR基準の絶対パスにする。
-    splash_image_path = app_path("kemoffu_logo.png")
-    original_pixmap = QPixmap(splash_image_path)
+    splash_image_path = resolve_resource_path("kemoffu_logo.png")
+    original_pixmap = QPixmap(splash_image_path) if splash_image_path else QPixmap()
     
     if not original_pixmap.isNull():
         pixmap = original_pixmap.scaled(
