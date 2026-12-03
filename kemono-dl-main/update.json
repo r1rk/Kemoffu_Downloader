@@ -1,0 +1,10 @@
+{
+  "version": "2.0.0",
+  "latest_version": "2.0.0",
+  "download_url": "https://github.com/r1rk/kemoffu_downloader/releases/download/v2.0.0/kemoffu-base.zip",
+  "changelog": {
+    "ja": "配布パッケージを onedir 構成に変更し、Chromium を WebEngine アドオンとして分離しました。\n起動速度およびパッケージサイズの最適化を行いました。",
+    "en": "Migrated distribution layout to onedir and separated Chromium into WebEngine addon.\nOptimized startup time and package size."
+  },
+  "mandatory": false
+}
