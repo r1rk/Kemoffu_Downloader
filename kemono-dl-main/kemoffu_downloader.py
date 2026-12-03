@@ -15,6 +15,9 @@ if "--internal-run-kemono-dl" in sys.argv:
         if sys.stderr is None:
             sys.stderr = _InternalNullWriter()
     sys.argv = ["kemono-dl.py"] + [a for a in sys.argv[1:] if a != "--internal-run-kemono-dl"]
+    import builtins
+    builtins.exit = sys.exit
+    builtins.quit = sys.exit
     _app_root = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
     for _p in (os.getcwd(), _app_root):
         if _p and str(_p) not in sys.path:
