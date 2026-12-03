@@ -14,6 +14,10 @@ The actual download process is handled by the `kemono-dl` CLI engine. On top of 
 > You can hover your mouse over GUI controls to view detailed tooltips explaining what each option does.
 >
 > This README focuses on the major features and GUI-specific functionality.
+> **Python is not required.**
+> The exe build bundles everything, so you do not need to install Python.
+> The `pip install` commands later in this document are for **running from source (developers)**.
+> Regular users can skip them.
 
 ## Features
 
@@ -104,6 +108,8 @@ Kemoffu also supports downloading through proxies. Combined with parallel downlo
 ```bash
 pip install -r requirements.txt
 ````
+**If you are using the exe build, Python is not involved.**
+Only if you are running from source, make sure Python is installed and available on PATH.
 
 The requirements file includes dependencies for both Kemoffu Downloader and the bundled `kemono-dl` CLI engine.
 
@@ -276,6 +282,8 @@ Make sure `PyQt6-WebEngine` is installed:
 ```bash
 pip install PyQt6-WebEngine
 ```
+For the exe build, extract `webengine-addon.zip` into the `webengine` folder.
+If you are running from source, run the following instead.
 
 Restart the application after installing the package if necessary.
 
