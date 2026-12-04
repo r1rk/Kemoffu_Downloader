@@ -41,3 +41,6 @@ kemono-dl-main/tools/tesuya.py
 Mullvad Proxy Auto Refresher.spec
 
 config_mp.json
+
+kemono-dl-main/tools/release.ps1
+config_mp.json
