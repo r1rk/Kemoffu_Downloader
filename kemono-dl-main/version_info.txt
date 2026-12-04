@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=(2, 0, 1, 0),
+    prodvers=(2, 0, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Kisaragi Ririka'),
             StringStruct('FileDescription', 'Kemoffu Downloader'),
-            StringStruct('FileVersion', '2.0.0'),
+            StringStruct('FileVersion', '2.0.1'),
             StringStruct('InternalName', 'Kemoffu Downloader'),
             StringStruct('LegalCopyright', 'Copyright (C) 2026 r1rk. All rights reserved.'),
             StringStruct('OriginalFilename', 'Kemoffu_Downloader.exe'),
             StringStruct('ProductName', 'Kemoffu Downloader'),
-            StringStruct('ProductVersion', '2.0.0')
+            StringStruct('ProductVersion', '2.0.1')
           ]
         )
       ]

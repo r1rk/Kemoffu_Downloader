@@ -209,7 +209,7 @@ def is_newer_version(latest, current):
     except Exception:
         return False
 
-CURRENT_VERSION = "2.0.0"
+CURRENT_VERSION = "2.0.1"
 MAX_PER_PROXY = 5
 KEMONO_DL_REPO = "L4cache/kemono-dl"
 KEMONO_DL_COMMIT = "6f432fc050233cb14bf825529a4cdf6ca5bcfdc2"
@@ -1202,7 +1202,8 @@ class TaskWidget(QWidget):
 
     def update_progress(self, current, total, text):
         if total > 0:
-            self.progress_bar.setValue(int((current / total) * 100))
+            pct = max(0, min(100, int((current / total) * 100)))
+            self.progress_bar.setValue(pct)
         self.lbl_status.setText(text)
 
     def set_finished(self, success):
@@ -2149,7 +2150,8 @@ class WorkerProcess(QObject):
                 try:
                     current = float(m.group(1))
                     total = float(m.group(2))
-                    status_text = f"{current}/{total} {m.group(3)} @ {m.group(4)} (ETA: {m.group(5)})"
+                    eta_str = m.group(5).strip().rstrip(")")
+                    status_text = f"{current}/{total} {m.group(3)} @ {m.group(4).strip()} (ETA: {eta_str})"
                     self.progress_signal.emit(self.task_id, current, total, status_text)
                 except: pass
         else:
@@ -2943,6 +2945,7 @@ link.Save
             "Native Engine: [Experimental] (Unsupported: kemono.cr / coomer.st, archive.txt, suspend/resume, --favorites, etc.)"
         )
         self.lbl_native_notice.setStyleSheet("color: #888; font-size: 11px;")
+        self.lbl_native_notice.setWordWrap(True)
         self.lbl_native_notice.setToolTip(
             "新しい取り込み方式 (config.json engine=\"native\") は実験的機能です。\n"
             "未対応項目: kemono.cr / coomer.st、archive.txt 連携、一時停止/再開、一部CLIオプション(--favorites/--dms/--comments等)"
@@ -2951,10 +2954,13 @@ link.Save
             "Unsupported: kemono.cr / coomer.st, archive.txt integration, suspend/resume, some CLI options (--favorites/--dms/--comments, etc.)"
         )
         self.lbl_native_notice.setVisible(False)
-        ctrl_layout.addWidget(self.lbl_native_notice)
         main_layout.addLayout(ctrl_layout, 0)
+        main_layout.addWidget(self.lbl_native_notice, 0)
 
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.setMinimumWidth(0)
         self.tabs.setFixedHeight(385) # スクロールバー解消のため拡張
         
         self.build_option_tabs()
@@ -3534,6 +3540,7 @@ link.Save
                     tooltip = tooltip_dict.get(CURRENT_LANG, tooltip_dict["en"])
 
                     container = QWidget()
+                    container.setMinimumWidth(0)
                     h_layout = QHBoxLayout(container)
                     h_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -3551,6 +3558,8 @@ link.Save
                     elif ui_type == "text":
                         le = LocalizedLineEdit()
                         le.setText(default)
+                        le.setMinimumWidth(60)
+                        le.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                         le.setToolTip(tooltip)
                         self.widgets_map[arg] = {"widget": le, "type": "text"}
                         h_layout.addWidget(lbl)
@@ -3563,9 +3572,12 @@ link.Save
                         self.widgets_map[arg] = {"widget": sb, "type": "int"}
                         h_layout.addWidget(lbl)
                         h_layout.addWidget(sb)
+                        h_layout.addStretch()
                     elif ui_type == "file":
                         le = LocalizedLineEdit()
                         le.setText(default)
+                        le.setMinimumWidth(60)
+                        le.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                         btn = QPushButton(L("btn_browse"))
                         btn.clicked.connect(lambda checked, l=le: self.browse_file(l))
                         self.widgets_map[arg] = {"widget": le, "type": "text"}
@@ -3578,10 +3590,10 @@ link.Save
                             btn_login.clicked.connect(lambda: CookieLoginDialog(self, is_auto_prompt=False).exec())
                             h_layout.addWidget(btn_login)
 
-                    row_layout.addWidget(container)
+                    row_layout.addWidget(container, 1)
 
                 if len(UI_DEFINITIONS.get(key, [])) % 2 != 0:
-                    row_layout.addWidget(QWidget())
+                    row_layout.addWidget(QWidget(), 1)
 
                 layout.addLayout(grid_layout)
                 
@@ -4222,11 +4234,15 @@ link.Save
                 t = self.group_stats[group_id]["total"]
                 
                 if CURRENT_LANG == "ja":
-                    tw.lbl_status.setText(f"投稿処理中: {c}/{t} 件完了 | {text}")
+                    status = f"投稿処理中: {c}/{t} 件完了 | {text}"
                 else:
-                    tw.lbl_status.setText(f"Processing: {c}/{t} Completed | {text}")
+                    status = f"Processing: {c}/{t} Completed | {text}"
+                if t == 1 and total > 0:
+                    tw.update_progress(current, total, status)
+                else:
+                    tw.lbl_status.setText(status)
             else:
-                tw.lbl_status.setText(text)
+                tw.update_progress(current, total, text)
 
     def manage_queue(self):
         if self.is_paused or not self.is_running: return
@@ -4586,6 +4602,9 @@ link.Save
                     
                 if c >= t:
                     tw.set_finished(True)
+        else:
+            if ui_task_id in self.task_widgets:
+                self.task_widgets[ui_task_id].set_finished(success)
 
     def toggle_pause(self):
         if not self.is_running: return
